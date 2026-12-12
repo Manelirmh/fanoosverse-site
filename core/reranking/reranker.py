@@ -78,14 +78,29 @@ class Reranker:
             return self._fallback(request, candidates, top_out, started,
                                   "disabled")
 
-        documents = [
-            build_document_text(item, self.config.text_fields)
-            for item in candidates
-        ]
+        # Ads without any text cannot be scored (the API rejects empty texts):
+        # they are not sent, and are appended after the scored ads.
+        texts = [build_document_text(item, self.config.text_fields)
+                 for item in candidates]
+        usable = [(item, text) for item, text in zip(candidates, texts)
+                  if text.strip()]
+        skipped = [item for item, text in zip(candidates, texts)
+                   if not text.strip()]
+        if not usable:
+            return self._fallback(request, candidates, top_out, started,
+                                  "no_text")
+        scored_candidates = [item for item, _ in usable]
+        documents = [text for _, text in usable]
 
         try:
             pairs = self.client.rerank(request.query, documents, top_n=top_out)
-            results = self._build_results(candidates, pairs, top_out)
+            results = self._build_results(scored_candidates, pairs, top_out)
+            for item in skipped:
+                if len(results) >= top_out:
+                    break
+                results.append(RerankedItem(
+                    id=item.id, rank=len(results) + 1, rerank_score=0.0,
+                    retrieval_score=item.score, payload=item.payload))
         except RerankError as err:
             if not self.fallback_on_error:
                 raise

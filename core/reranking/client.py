@@ -46,6 +46,8 @@ class RerankClient:
 
     def __init__(self, config: RerankerConfig) -> None:
         self.config = config
+        # Totals reported by the provider (AvalAI returns usage and cost).
+        self.usage = {"calls": 0, "tokens": 0, "cost_usd": 0.0, "cost_irt": 0.0}
 
     def rerank(self, query, documents, top_n=None):
         """Return (index, score) pairs sorted from most to least relevant."""
@@ -70,6 +72,7 @@ class RerankClient:
             try:
                 body = self._post_once(payload)
                 pairs = self._parse(body, len(documents))
+                self._record_usage(body)
                 if not pairs:
                     raise RerankError("The API returned no results", "transient")
                 return pairs
@@ -82,6 +85,22 @@ class RerankClient:
                     wait = err.retry_after or default_wait
                     time.sleep(min(wait, MAX_WAIT_SECONDS))
         raise last_error
+
+    def _record_usage(self, body):
+        """Add the usage and cost reported in a response (if any) to the totals."""
+        self.usage["calls"] += 1
+        if not isinstance(body, dict):
+            return
+        usage = body.get("usage") or {}
+        cost = body.get("estimated_cost") or {}
+        try:
+            self.usage["tokens"] += int(
+                usage.get("total_tokens", usage.get("prompt_tokens", 0)))
+            # "unit" is assumed to be USD (matches the published rate), "irt" is toman.
+            self.usage["cost_usd"] += float(cost.get("unit", 0))
+            self.usage["cost_irt"] += float(cost.get("irt", 0))
+        except (TypeError, ValueError, AttributeError):
+            pass  # usage is informational; never fail a rerank because of it
 
     def _post_once(self, payload):
         url = self.config.base_url + self.config.endpoint_path

@@ -11,6 +11,8 @@ import unittest
 from core.reranking.client import RerankError
 from core.reranking.config import RerankerConfig
 from core.reranking.models import RerankRequest, RetrievedItem
+from unittest import mock
+
 from core.reranking.client import RerankClient
 from core.reranking.reranker import (Reranker, build_document_text,
                                      rerank_results)
@@ -162,17 +164,72 @@ class RerankerTests(unittest.TestCase):
         response = reranker.rerank(RerankRequest(query="q", results=make_items()))
         self.assertEqual(response.fallback_reason, "api_error:transient")
 
+    def test_ads_without_text_are_not_sent_and_come_last(self):
+        client = FakeClient(pairs=[(1, 0.9), (0, 0.4)])
+        reranker = Reranker(make_config(), client)
+        items = make_items()
+        items.insert(1, RetrievedItem(id="empty", score=0.85, payload={}))
+        response = reranker.rerank(RerankRequest(query="q", results=items,
+                                                 top_n_output=4))
+        self.assertEqual(len(client.calls[0][1]), 3)
+        self.assertFalse(response.fallback_used)
+        self.assertEqual([r.id for r in response.results],
+                         ["b2", "a1", "empty"])
+        self.assertEqual(response.results[-1].rerank_score, 0.0)
+
+    def test_all_ads_without_text_fall_back(self):
+        client = FakeClient(pairs=[(0, 0.9)])
+        reranker = Reranker(make_config(), client)
+        items = [RetrievedItem(id=1, payload={}), RetrievedItem(id=2, payload={})]
+        response = reranker.rerank(RerankRequest(query="q", results=items))
+        self.assertEqual(client.calls, [])
+        self.assertTrue(response.fallback_used)
+        self.assertEqual(response.fallback_reason, "no_text")
+
     def test_rerank_results_never_raises_on_bad_input(self):
-        output = rerank_results("q", [{"bad": 1}, "not a dict"])
+        with mock.patch.object(RerankerConfig, "from_env",
+                               return_value=make_config(enabled=False)):
+            output = rerank_results("q", [{"bad": 1}, "not a dict"])
         self.assertTrue(output["fallback_used"])
         self.assertEqual(output["fallback_reason"], "invalid_input")
 
     def test_rerank_results_accepts_point_id_and_is_disabled_by_default(self):
         items = [{"point_id": "p1", "score": 0.9, "payload": {"text": "x"}},
                  {"id": "p2", "score": 0.5, "payload": {}}]
-        output = rerank_results("q", items)
+        # Isolated from the developer's real .env (which may enable the API).
+        with mock.patch.object(RerankerConfig, "from_env",
+                               return_value=make_config(enabled=False)):
+            output = rerank_results("q", items)
         self.assertEqual([r["id"] for r in output["results"]], ["p1", "p2"])
         self.assertEqual(output["fallback_reason"], "disabled")
+
+    def test_parses_real_avalai_response_shape(self):
+        # Shape returned by api.avalai.ir/v1/rerank (qwen3-rerank): "data" list.
+        body = {"object": "list", "data": [
+            {"object": "rerank_result", "index": 1, "relevance_score": 0.709},
+            {"object": "rerank_result", "index": 0, "relevance_score": 0.361},
+            {"object": "rerank_result", "index": 2, "relevance_score": 0.217}],
+            "model": "qwen3-rerank", "usage": {"prompt_tokens": 67, "total_tokens": 67},
+            "estimated_cost": {"unit": "0.0000067000", "irt": 1.96}}
+        self.assertEqual(RerankClient._parse(body, 3),
+                         [(1, 0.709), (0, 0.361), (2, 0.217)])
+
+    def test_client_records_provider_usage(self):
+        body = {"data": [{"index": 0, "relevance_score": 0.5}],
+                "usage": {"total_tokens": 67},
+                "estimated_cost": {"unit": "0.0000067000", "irt": 1.96}}
+
+        class FakeApi(RerankClient):
+            def _post_once(self, payload):
+                return body
+
+        client = FakeApi(make_config())
+        client.rerank("q", ["doc"])
+        client.rerank("q", ["doc"])
+        self.assertEqual(client.usage["calls"], 2)
+        self.assertEqual(client.usage["tokens"], 134)
+        self.assertAlmostEqual(client.usage["cost_usd"], 0.0000134)
+        self.assertAlmostEqual(client.usage["cost_irt"], 3.92)
 
     def test_none_score_and_payload_from_qdrant_are_accepted(self):
         item = RetrievedItem(id="u1", score=None, payload=None)

@@ -19,7 +19,7 @@ CPU usage are negligible on the 4 GB / 2-core server.
 | Data contracts, config, API client, reranking logic | Done |
 | Unit tests (no network, no API key needed) | Done, 18 tests passing |
 | Optional component | Disabled by default (`RERANKER_ENABLED=false`); never interrupts Retrieval |
-| Live connection to the external API | **Pending**: API key and rerank model are not confirmed yet. Nothing in this module has been verified against a real API. Live verification must be done before enabling it in production |
+| Live connection to the external API | Checked by hand once: `qwen3-rerank` on AvalAI (`https://api.avalai.ir/v1/rerank`) answered a 3-document test correctly and the client reads its response shape. A full evaluation and a production check are still pending |
 | Text fields used to represent an ad | Matched to the sample vector files (`payload` keys); to be confirmed against the real Retrieval output |
 | Evaluation script and sample queries | Done (`evaluation/evaluate.py`); real numbers pending live API and real Retrieval output |
 | Resource usage and cost report | Pending: needs live API |
@@ -136,12 +136,29 @@ results = [
 | Network error, timeout, HTTP 408/409/425/429, HTTP 5xx | Treated as transient: retried with exponential backoff (honours `Retry-After`, max wait 30 s) |
 | HTTP 400/401/402/403/404, missing settings, unexpected response format | Treated as fatal: not retried |
 | Empty `results` list from the API | Treated as a transient failure (retried), then fallback |
-| Any failure after retries, or any unexpected error inside the module | **Fallback**: the original Retrieval order is returned (cut to `top_n_output`), `fallback_used` is `true` and `fallback_reason` tells why (`api_error:<kind>`, `empty_results`, `unexpected_error`), so the RAG pipeline never breaks |
+| Any failure after retries, or any unexpected error inside the module | **Fallback**: the original Retrieval order is returned (cut to `top_n_output`), `fallback_used` is `true` and `fallback_reason` tells why (`api_error:<kind>`, `empty_results`, `no_text`, `unexpected_error`), so the RAG pipeline never breaks |
+| Ad with no usable text (empty payload) | Not sent to the API (it rejects empty texts); it is appended after the scored ads with `rerank_score` 0. If no ad has text: fallback with `fallback_reason="no_text"` |
 | `RERANKER_ENABLED` is not true | Fallback with `fallback_reason="disabled"`; no API call is made |
 | Invalid input to `rerank_results()` | Original order is returned with `fallback_reason="invalid_input"`; the function never raises |
 
 Construct `Reranker(fallback_on_error=False)` to raise `RerankError` instead.
 The failure is always logged under the logger name `fanoos.reranking`.
+
+## Provider notes: AvalAI (`qwen3-rerank`)
+
+- Use `RERANKER_BASE_URL=https://api.avalai.ir/v1` and `RERANKER_MODEL=qwen3-rerank`.
+  The address `https://api.avalapis.ir/v1` is meant for servers inside Iran;
+  in a first test its `/rerank` route answered with a gateway timeout (504), so
+  check it again from the server before using it.
+- The response is `{"data": [{"index", "relevance_score"}], "usage": {...},
+  "estimated_cost": {...}}`. The client reads `data` (or `results`) and records
+  the reported tokens and cost in `RerankClient.usage`; the evaluation script
+  prints them.
+- The reported cost matched the published rate of 0.1 USD per million input
+  tokens (67 tokens cost 0.0000067). The exact model size behind
+  `qwen3-rerank` is not published.
+- The key of this service is separate from the `EXTRACTOR_` key, so set
+  `RERANKER_API_KEY` explicitly in `/core/.env`.
 
 ## Assumed provider API
 

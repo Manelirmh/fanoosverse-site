@@ -175,14 +175,15 @@ def evaluate(args):
                       "precision": precision_at(after, k)},
         })
 
-    return rows, usage, skipped
+    provider = getattr(client, "usage", None)
+    return rows, usage, skipped, provider
 
 
 def mean(values):
     return sum(values) / len(values) if values else 0.0
 
 
-def print_report(rows, usage, skipped, args):
+def print_report(rows, usage, skipped, args, provider=None):
     k = args.top_out
     print(f"\nEvaluation at k={k}  (queries scored: {len(rows)}, "
           f"skipped without relevant ads: {skipped})")
@@ -203,6 +204,12 @@ def print_report(rows, usage, skipped, args):
           f"characters sent: {usage['chars_sent']}")
     if calls:
         print(f"average latency per query: {usage['latency_ms'] / calls:.0f} ms")
+    if provider and provider.get("tokens"):
+        print(f"provider-reported tokens: {provider['tokens']}   "
+              f"cost: {provider['cost_usd']:.6f} USD "
+              f"({provider['cost_irt']:.2f} toman)")
+        print(f"average per query: {provider['tokens'] / calls:.0f} tokens, "
+              f"{provider['cost_usd'] / calls:.6f} USD")
 
 
 def main():
@@ -219,10 +226,11 @@ def main():
     if not args.runs and not args.ads:
         parser.error("provide --runs or --ads")
 
-    rows, usage, skipped = evaluate(args)
-    print_report(rows, usage, skipped, args)
+    rows, usage, skipped, provider = evaluate(args)
+    print_report(rows, usage, skipped, args, provider)
     report = {"top_out": args.top_out, "per_query": rows, "usage": usage,
-              "skipped": skipped, "offline": args.offline}
+              "provider_usage": provider, "skipped": skipped,
+              "offline": args.offline}
     Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2),
                               encoding="utf-8")
     print(f"report written to {args.out}")
