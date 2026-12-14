@@ -193,7 +193,20 @@ class RerankerTests(unittest.TestCase):
         self.assertTrue(output["fallback_used"])
         self.assertEqual(output["fallback_reason"], "invalid_input")
 
-    def test_rerank_results_accepts_point_id_and_is_disabled_by_default(self):
+    def test_missing_key_keeps_order_without_calling_api(self):
+        client = FakeClient(pairs=[(2, 0.9)])
+        config = make_config(api_key="")
+        response = Reranker(config, client).rerank(
+            RerankRequest(query="q", results=make_items()))
+        self.assertEqual(client.calls, [])
+        self.assertTrue(response.fallback_used)
+        self.assertEqual(response.fallback_reason, "not_configured")
+
+    def test_enabled_by_default(self):
+        self.assertTrue(RerankerConfig(api_key="k", base_url="u",
+                                       model="m").enabled)
+
+    def test_rerank_results_accepts_point_id_when_reranking_is_off(self):
         items = [{"point_id": "p1", "score": 0.9, "payload": {"text": "x"}},
                  {"id": "p2", "score": 0.5, "payload": {}}]
         # Isolated from the developer's real .env (which may enable the API).
