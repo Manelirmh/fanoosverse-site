@@ -18,7 +18,7 @@ CPU usage are negligible on the 4 GB / 2-core server.
 |------|-------|
 | Data contracts, config, API client, reranking logic | Done |
 | Unit tests (no network, no API key needed) | Done, 18 tests passing |
-| Optional component | Disabled by default (`RERANKER_ENABLED=false`); never interrupts Retrieval |
+| Enabled by default | `RERANKER_ENABLED=true` is the default. Any problem (no key, API down, empty answer) keeps the Retrieval order, so reranking never stops the RAG pipeline |
 | Live connection to the external API | Checked by hand once: `qwen3-rerank` on AvalAI (`https://api.avalai.ir/v1/rerank`) answered a 3-document test correctly and the client reads its response shape. A full evaluation and a production check are still pending |
 | Text fields used to represent an ad | Matched to the sample vector files (`payload` keys); to be confirmed against the real Retrieval output |
 | Evaluation script and sample queries | Done (`evaluation/evaluate.py`); real numbers pending live API and real Retrieval output |
@@ -46,7 +46,7 @@ environment variables. See `.env.example`.
 
 | Variable | Meaning | Default |
 |----------|---------|---------|
-| `RERANKER_ENABLED` | Turns reranking on. When false, the original Retrieval order is returned and the API is never called | `false` |
+| `RERANKER_ENABLED` | Reranking on/off. When false, the original Retrieval order is returned and the API is never called | `true` |
 | `RERANKER_API_KEY` | API key. If empty, inherited from `EXTRACTOR_API_KEY` only when the base URL is the same | none |
 | `RERANKER_BASE_URL` | Provider base URL | inherited from `EXTRACTOR_BASE_URL` |
 | `RERANKER_MODEL` | Rerank model name | none (required) |
@@ -156,7 +156,8 @@ always found under `id`.
 | Empty `results` list from the API | Treated as a transient failure (retried), then fallback |
 | Any failure after retries, or any unexpected error inside the module | **Fallback**: the original Retrieval order is returned (cut to `top_n_output`), `fallback_used` is `true` and `fallback_reason` tells why (`api_error:<kind>`, `empty_results`, `no_text`, `unexpected_error`), so the RAG pipeline never breaks |
 | Ad with no usable text (empty payload) | Not sent to the API (it rejects empty texts); it is appended after the scored ads with `rerank_score` 0. If no ad has text: fallback with `fallback_reason="no_text"` |
-| `RERANKER_ENABLED` is not true | Fallback with `fallback_reason="disabled"`; no API call is made |
+| `RERANKER_ENABLED=false` | Fallback with `fallback_reason="disabled"`; no API call is made |
+| Key, base URL or model missing | Fallback with `fallback_reason="not_configured"`; no API call is made, one warning is logged |
 | Invalid input to `rerank_results()` | Original order is returned with `fallback_reason="invalid_input"`; the function never raises |
 
 Construct `Reranker(fallback_on_error=False)` to raise `RerankError` instead.
@@ -193,8 +194,29 @@ built in `RerankClient.rerank()` need to change.
 - No local model, no GPU, no large dependencies (the client uses the standard library).
 - Each ad is converted to a short text, truncated to 2000 characters, to limit
   the tokens billed by the provider.
-- Cost and latency scale with `RERANKER_TOP_N_INPUT`. Measured figures will be
-  added here after the live evaluation.
+- Cost and latency scale with `RERANKER_TOP_N_INPUT`.
+
+### Measured usage (2026-12-12, `qwen3-rerank` on AvalAI)
+
+Measured with `evaluation/evaluate.py` on 203 ads, 9 queries, 50 ads per
+query, full payload text (about 1,780 characters per ad):
+
+| Item | Value |
+|------|-------|
+| Characters sent per query | about 89,000 |
+| Tokens billed per query | about 42,700 (Persian text is about 2 characters per token) |
+| Cost per query | about 0.0043 USD (provider estimate; matches the published 0.1 USD per million tokens) |
+| Cost for 1,000 queries | about 4.3 USD |
+| Latency per query (50 ads) | about 3.6 s on average |
+| Memory and CPU on the server | negligible: no local model, only an HTTP call |
+
+Cost and latency fall roughly in proportion to the number of ads sent
+(`RERANKER_TOP_N_INPUT`) and to the text length. Their effect on ranking
+quality has not been measured yet.
+
+These numbers come from a small evaluation (9 scored queries) and from a
+keyword baseline, not from the real Retrieval service. Treat them as an
+estimate until the evaluation is repeated with real Retrieval output.
 
 ## Evaluation
 
@@ -228,3 +250,30 @@ python -m unittest core.reranking.tests.test_reranker -v
 ```
 
 The tests use a fake client, so they need no network and no API key.
+
+## Enable it and change the model
+
+Put these lines in `/core/.env` (never commit that file). The values below are
+the ones verified on 2026-12-12:
+
+```
+RERANKER_ENABLED=true
+RERANKER_BASE_URL=https://api.avalai.ir/v1
+RERANKER_MODEL=qwen3-rerank
+RERANKER_API_KEY=<your AvalAI key>
+```
+
+To change the model, only `RERANKER_MODEL` (and, for another provider,
+`RERANKER_BASE_URL` / `RERANKER_API_KEY`) has to change. The provider must
+offer a `POST {base_url}/rerank` endpoint that accepts `model`, `query`,
+`documents` and `top_n` and answers with a list of `index` and
+`relevance_score` (in `results` or `data`). If a provider answers in another
+shape, only `RerankClient._parse()` needs an update.
+
+Check the connection:
+
+```
+python -c "from core.reranking.config import RerankerConfig; from core.reranking.client import RerankClient; c=RerankerConfig.from_env(); print(c.missing()); print(RerankClient(c).rerank('python backend developer',['Java frontend developer','Python backend engineer with Django','Graphic designer']))"
+```
+
+The first line must be `[]`; the second must rank the Python document first.

@@ -6,10 +6,11 @@ the Retrieval service, asks the external rerank API for new relevance
 scores, and returns the same ads in the new order. The ad id and the
 original payload are copied unchanged.
 
-The module is an OPTIONAL component and never interrupts the pipeline:
-the original Retrieval order is returned (with fallback_used=True and a
+Reranking is enabled by default, and it never interrupts the pipeline: the
+original Retrieval order is returned (with fallback_used=True and a
 fallback_reason) when
-    - reranking is disabled (RERANKER_ENABLED is not true),
+    - reranking is switched off (RERANKER_ENABLED=false),
+    - the key, base URL or model is not configured ("not_configured"),
     - the external API fails (timeout, rate limit, bad key, ...),
     - the API answers with an empty or invalid result,
     - or anything unexpected happens inside the module.
@@ -60,6 +61,8 @@ def build_document_text(item, text_fields):
 class Reranker:
     """Reorders Retrieval results by true relevance to the query."""
 
+    _warned_missing = False  # log the "not configured" warning only once
+
     def __init__(self, config=None, client=None, fallback_on_error=True):
         self.config = config or RerankerConfig.from_env()
         self.client = client or RerankClient(self.config)
@@ -77,6 +80,15 @@ class Reranker:
         if not self.config.enabled:
             return self._fallback(request, candidates, top_out, started,
                                   "disabled")
+        missing = self.config.missing()
+        if missing:
+            if not Reranker._warned_missing:
+                Reranker._warned_missing = True
+                logger.warning("Reranking is not configured (missing %s); "
+                               "keeping the Retrieval order",
+                               ", ".join(missing))
+            return self._fallback(request, candidates, top_out, started,
+                                  "not_configured")
 
         # Ads without any text cannot be scored (the API rejects empty texts):
         # they are not sent, and are appended after the scored ads.
